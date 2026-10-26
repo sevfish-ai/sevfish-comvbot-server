@@ -1,13 +1,15 @@
 """记忆集清理：让智能体把「智能体自己写的」客户事实压缩成更少、不重复的"当前状态"。
 
-三条边界（**代码强制，不靠提示词** —— 提示词只是让模型知道有这些事实）：
+每条边界（**代码强制，不靠提示词** —— 提示词只是让模型知道有这些事实）：
   ① 只处理"自上次清理以来**有新的智能体事实**"的客户（`dirty_customers`），新记忆很少时
      不会把整套记忆反复丢给 LLM；
-  ② 只删改 `source='agent'` 的条目；`source='manual'`（人工补录 / 导入）**一个都不动** ——
+  ② 只动 `source='agent'` 的条目；`source='manual'`（人工补录 / 导入）**一个都不动** ——
      即使模型把它们写进整理结果，服务端也会在落库前丢弃（见 `_apply`）；
-  ③ 模型返回空 / JSON 解析失败 / 调用异常 → **什么都不删**，只写一条失败日志。
+  ③ 模型返回空 / JSON 解析失败 / 调用异常 → **什么都不动**，只写一条失败日志。
 
-每次清理都往 `memory_cleanup_log` 留档（清理前/后的清单），因为清理是唯一会删记忆的操作。
+清理不再真删：旧条目置 `valid_to`（end_reason='consolidated'），保留期
+`SUPERSEDED_KEEP_DAYS` 天后由 `purge_superseded` 真删 —— 历史可回看，误清可追。
+`memory_cleanup_log` 仍然每次留档（清理前/后清单）。
 """
 
 import json
@@ -34,11 +36,15 @@ SYSTEM_PROMPT = """你是"客户记忆整理员"。任务：把某个客户的�
 2. 保留仍然有效的信息：客户身份/公司/角色、偏好与禁忌、产品兴趣、订购意向、订单要点、承诺与约定时间、投诉与顾虑。
 3. 被后续事实取代的旧事实要合并掉（例：「账期改成 40 天」「账期改成 45 天」「账期 35 天」→ 合并为「账期要求 35 天（此前提过 40/45 天）」）。
 4. 每条一句话，只写客户的事实，不写评价与推测；单条不超过 %d 字；不要把寒暄当成事实。
-5. 结果**只输出一个 JSON 数组**（字符串数组），不要任何解释、不要 markdown 代码块。
-   确实没有任何值得保留的事实就输出空数组 []。
+5. 结果**只输出一个 JSON 对象**，不要任何解释、不要 markdown 代码块：
+   {"facts": ["合并后的事实", ...], "profile": "客户当前状态摘要"}
+   - facts：字符串数组；确实没有任何值得保留的事实就 []。
+   - profile：**不超过 200 字**的客户画像，写「他是谁 / 想要什么 / 怎么沟通最有效 / 当前阶段」，
+     只写仍然成立的结论，不写时间线流水账；判断不了就留空串 ""。
 
 输出示例：
-["客户是苏州的经销商", "账期要求 35 天（此前提过 40/45 天）"]""" % ITEM_MAX_CHARS
+{"facts": ["客户是苏州的经销商", "账期要求 35 天（此前提过 40/45 天）"],
+ "profile": "苏州经销商，做工业配件；决策快、重账期，报价要含税运明细。"}""" % ITEM_MAX_CHARS
 
 
 def _extract_json_array(text: str) -> Optional[List[str]]:
@@ -63,6 +69,35 @@ def _extract_json_array(text: str) -> Optional[List[str]]:
         if isinstance(x, str) and x.strip():
             out.append(x.strip())
     return out
+
+
+def _parse_output(text: str) -> Tuple[Optional[List[str]], str]:
+    """解析模型输出：新格式 {"facts": [...], "profile": "..."}，也兼容旧的纯数组。
+
+    返回 (facts 或 None, profile)。None = 无法解析（调用方按"什么都不动"处理）。
+    """
+    if not text:
+        return None, ""
+    raw = text.strip()
+    fence = re.search(r"```(?:json)?\s*(.+?)```", raw, re.S)
+    if fence:
+        raw = fence.group(1).strip()
+    if raw.startswith("{"):
+        start, end = raw.find("{"), raw.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                data = json.loads(raw[start : end + 1])
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                facts = data.get("facts")
+                if not isinstance(facts, list):
+                    facts = data.get("items")
+                if not isinstance(facts, list):
+                    return None, ""
+                out = [x.strip() for x in facts if isinstance(x, str) and x.strip()]
+                return out, str(data.get("profile") or "").strip()
+    return _extract_json_array(text), ""
 
 
 class MemoryCleanupService:
@@ -93,8 +128,12 @@ class MemoryCleanupService:
         await asyncio.sleep(30)   # 让启动流程先跑完
         while self._running:
             try:
-                for st in await memory_service.due_cleanup_sets():
+                due = await memory_service.due_cleanup_sets()
+                for st in due:
                     await self.cleanup_set(st["id"], trigger="auto")
+                if due:
+                    # 失效历史的保留期到了就真删（跟清理同频，不额外起调度）
+                    await memory_service.purge_superseded()
             except Exception:
                 logger.exception("记忆清理调度出错（不影响服务）")
             await asyncio.sleep(CLEANUP_TICK_SECONDS)
@@ -176,7 +215,7 @@ class MemoryCleanupService:
                     {"role": "user", "content": user_prompt}],
             allow_extra_tools=False,
         )
-        parsed = _extract_json_array(text)
+        parsed, profile = _parse_output(text)
         if parsed is None:
             logger.warning(f"清理输出无法解析 set={set_id} customer={customer_id}: {str(text)[:120]}")
             return [], [], "failed", f"模型输出无法解析为 JSON 数组（原 {len(agent_items)} 条未改动）"
@@ -203,7 +242,13 @@ class MemoryCleanupService:
             return [], [], "skipped", f"整理结果为空，已跳过（原 {len(agent_items)} 条未改动）"
 
         old, written = await memory_service.replace_agent_items(set_id, customer_id, kept)
+        profile_done = False
+        if profile:
+            await memory_service.set_profile(set_id, customer_id, profile[:500])
+            profile_done = True
         note = f"{len(old)} → {len(written)} 条"
+        if profile_done:
+            note += f"，画像 {len(profile)} 字"
         if dropped_manual:
             note += f"（丢弃了 {dropped_manual} 条与人工事实重复的内容）"
         return old, written, "ok", note

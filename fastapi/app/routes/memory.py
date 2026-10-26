@@ -10,17 +10,31 @@
 import logging
 from typing import List
 
-from fastapi import APIRouter, Form, Query
+from fastapi import APIRouter, Form, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ..layout import esc, page
 from ..services import agent_service, memory_service, group_service, robot_service
 from ..services.memory_service import (
     CLEANUP_FREQ_CHOICES,
+    EVOLUTION_MODES,
+    PRESET_HINTS,
+    PRESET_LABELS,
+    RETRIEVAL_BACKENDS,
+    RETRIEVAL_MODES,
+    SENSITIVE_TEMPLATES,
+    SUPERSEDED_KEEP_DAYS,
+    TIER_CHOICES,
+    TIER_LABEL,
+    TIER_STABLE,
+    WRITE_MODES,
     cleanup_freq_label,
     ITEM_MAX_CHARS,
     ITEMS_PER_CUSTOMER,
     LIMITS,
+    policy_budget,
+    policy_layers_text,
+    truncate,
 )
 from ..services.memory_cleanup_service import memory_cleanup_service
 
@@ -83,6 +97,11 @@ def _set_form(action: str, org_id: int, st: dict = None, agents: List = None) ->
             <select name="cleanup_agent_id" id="cleanup-agent-{st.get('id', 'new')}"{' required' if cur_hours > 0 else ''}>{agent_opts}</select>
             <span class="muted" style="font-size:12px">选了频率就必须指定智能体（只列本组织的）</span></div>
       </div>
+      <p class="muted" style="font-size:12px;margin:6px 0 0">
+        新建的记忆集默认套用「客服」预设（注入 1500 字、稳定事实为主、写模式两者都开）。
+        创建后在详情页顶部「🧭 记忆策略」里换预设或逐项调参；清理频率留空 = 不清理，
+        <b>清理只会合并/置失效，不会丢事实</b>（历史保留期内可回看）。
+      </p>
       <div style="margin-top:8px"><button class="btn btn-primary">{'保存' if st.get('id') else '创建记忆集'}</button></div>
     </form>"""
 
@@ -109,6 +128,171 @@ def _limits_card() -> str:
     </div>"""
 
 
+_END_REASON_LABEL = {
+    "deleted": "人工删除",
+    "consolidated": "清理合并",
+    "manual": "以人工为准",
+}
+
+
+def _options(pairs, current) -> str:
+    return "".join(
+        f'<option value="{v}"{" selected" if v == current else ""}>{esc(lb)}</option>'
+        for v, lb in pairs
+    )
+
+
+def _policy_card(st: dict, org_id: int, view: int) -> str:
+    """记忆策略卡：分层预算 / 检索方式 / 演化 / 敏感治理（P2）。
+
+    企业差异只做「预设 + 参数」：预设把四项配好，参数允许再调；不引入自定义 DSL。
+    页面上每个参数都带一句「改它会发生什么」，避免管理员凭字段名猜。
+    """
+    pol = st["policy"]
+    total, _quotas = policy_budget(pol)
+    ret = pol["retrieval"]
+    sens = pol["sensitive"]
+    patterns = "\n".join(sens.get("forbid_patterns") or [])
+    preset_label = dict(PRESET_LABELS).get(pol["preset"], pol["preset"])
+    tier_hint = {
+        "profile": "「他是谁、想要什么、怎么沟通」——清理模型提炼的一段话",
+        "stable": "身份、公司、账期、偏好、禁忌等长期有效的事实",
+        "temporary": "一段时间内有效：出差、临时需求、短期安排",
+        "event": "带时间点的事：报价、投诉、承诺、推进节点",
+    }
+    tier_rows = "".join(
+        f"""<tr><td>{esc(label)}<div class="cell-sub">{esc(tier)}</div></td>
+            <td><div class="cell-sub">{esc(tier_hint.get(tier, ""))}</div></td>
+            <td><input type="number" min="0" max="2000" name="{tier}_inject_chars" value="{pol['layers'][tier]['inject_chars']}" class="inp-sm" style="width:90px"></td>
+            <td><input type="number" min="0" max="500" name="{tier}_items_max" value="{pol['layers'][tier]['items_max']}" class="inp-sm" style="width:90px"></td>
+            <td><input type="number" min="0" max="3650" name="{tier}_ttl_days" value="{pol['layers'][tier]['ttl_days']}" class="inp-sm" style="width:90px"></td></tr>"""
+        for tier, label in TIER_CHOICES
+    )
+    preset_cards = "".join(
+        f"""<form method="POST" action="/admin/memory/{st['id']}/policy/preset" style="margin:0">
+            <input type="hidden" name="org_id" value="{org_id}">
+            <input type="hidden" name="view" value="{view}">
+            <input type="hidden" name="preset" value="{key}">
+            <div style="border:1px solid var(--border);border-radius:8px;padding:10px;height:100%">
+                <div style="margin-bottom:6px"><b>{esc(label)}</b>
+                    {'<span class="badge badge-blue">当前</span>' if key == pol['preset'] else ''}</div>
+                <p class="card-sub" style="margin:0 0 8px">{esc(PRESET_HINTS.get(key, ""))}</p>
+                <button class="btn btn-outline btn-sm" onclick="return confirm('套用「{esc(label)}」预设会覆盖当前全部参数，继续？')">套用</button>
+            </div>
+        </form>"""
+        for key, label in PRESET_LABELS
+    )
+    template_boxes = "".join(
+        f"""<label style="display:flex;gap:6px;align-items:center;margin-right:14px">
+            <input type="checkbox" name="forbid_template" value="{key}"> {esc(label)}
+            <code class="muted">{esc(regex)}</code>
+        </label>"""
+        for key, label, regex in SENSITIVE_TEMPLATES
+    )
+    return f"""
+    <div class="card">
+        <h3>🧭 记忆策略 <span class="badge badge-blue">{esc(preset_label)}</span></h3>
+        <p class="card-sub">每家企业对长期记忆的诉求不同，这里决定<b>记什么、怎么检索、注入多少、留多久</b>。
+        当前生效：{esc(policy_layers_text(pol))}，合计上限 {total} 字；检索 {esc(dict(RETRIEVAL_MODES).get(ret['mode'], ret['mode']))}，
+        失效历史保留 {esc(str(pol['retention_days']))} 天（0 = 永久）。</p>
+        <p class="card-sub">⚠️ <b>0 是有意义的值</b>：注入字数 0 = 这一档完全不注入；单客户条数 0 = 这一档不取；有效期 0 = 永不过期；
+        保留期 0 = 失效历史永不自动真删。任何一档的配额都不能突破系统硬上限（合计 3000 字、每档每客户 50 条）。</p>
+
+        <h4 style="margin:14px 0 6px">① 选一套预设（三选一，之后可再改参数）</h4>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">{preset_cards}</div>
+
+        <form method="POST" action="/admin/memory/{st['id']}/policy" class="form-stack">
+            <input type="hidden" name="org_id" value="{org_id}">
+            <input type="hidden" name="view" value="{view}">
+            <input type="hidden" name="preset" value="{esc(pol['preset'])}">
+
+            <h4 style="margin:14px 0 6px">② 四档预算：每档分多少字、取几条、多久过期</h4>
+            <p class="card-sub">注入按 画像 → 稳定 → 临时 → 事件 的顺序装配；某一档没用完的额度会让给装不下的下一档。
+            <b>过期只是不再注入，不删除</b>（历史仍在「失效历史」里可回看）。</p>
+            <div class="table-wrap"><table>
+                <thead><tr><th>层</th><th>放什么</th><th>注入字数</th><th>单客户条数</th><th>有效期（天）</th></tr></thead>
+                <tbody>{tier_rows}</tbody>
+            </table></div>
+
+            <h4 style="margin:14px 0 6px">③ 写入与清理</h4>
+            <div class="form-row" style="align-items:flex-start">
+                <div class="form-group" style="flex:1"><label>写模式</label>
+                    <select name="write_mode">{_options(WRITE_MODES, pol['write_mode'])}</select>
+                    <div class="cell-sub">决定<b>谁往记忆里写</b>：模型主动记 = 它自己判断该记时调工具；
+                    自动抽取 = 会话安静 120 秒后由后台模型补抽（不给写入工具）；两者都开最不容易漏。</div></div>
+                <div class="form-group" style="flex:1"><label>清理时的演化</label>
+                    <select name="evolution">{_options(EVOLUTION_MODES, pol['evolution'])}</select>
+                    <div class="cell-sub">「合并时旧条置失效」= 清理把多条压成一条时，旧条保留在历史里（90 天内可回看）；
+                    「只追加」= 旧条原样留着，可能新旧说法同时被注入。</div></div>
+            </div>
+            <div class="form-row" style="align-items:flex-start">
+                <div class="form-group"><label>名册字数（0 = 不给名册）</label>
+                    <input type="number" min="0" max="20000" name="roster_chars" value="{pol['roster_chars']}" class="inp-sm">
+                    <div class="cell-sub">认不出当前客户时，把已知客户名册（名字 + 别名）注入进去让它认人；
+                    客户多时名册会吃掉注入预算，可调小或关掉。</div></div>
+                <div class="form-group"><label>失效历史保留（天，0 = 永久）</label>
+                    <input type="number" min="0" max="3650" name="retention_days" value="{pol['retention_days']}" class="inp-sm">
+                    <div class="cell-sub">被取代 / 人工删除的事实先保留这么多天，期满由清理任务真删；误删可在这期间从「失效历史」看到原话。</div></div>
+            </div>
+
+            <h4 style="margin:14px 0 6px">④ 检索方式</h4>
+            <div class="form-row" style="align-items:flex-start">
+                <div class="form-group" style="flex:1"><label>检索方式</label>
+                    <select name="retrieval_mode">{_options(RETRIEVAL_MODES, ret['mode'])}</select>
+                    <div class="cell-sub">「只按最近」零成本、永远可用；「相关度 + 近因」要向量，切过去后<b>必须跑一次回填</b>
+                    （`tests/manual_memory_embed.py`），否则存量事实没有向量、排序退化成随机。</div></div>
+                <div class="form-group" style="flex:1"><label>向量后端</label>
+                    <select name="retrieval_backend">{_options(RETRIEVAL_BACKENDS, ret['backend'])}</select>
+                    <div class="cell-sub">本地哈希向量免费、零依赖，语义区分度一般；远程 API 更准但要配模型与地址，换模型/维度后要 `--force` 重算。</div></div>
+            </div>
+            <div class="form-row" style="align-items:flex-end">
+                <div class="form-group" style="flex:1"><label>Embedding 模型（api 后端用）</label>
+                    <input type="text" name="retrieval_model" value="{esc(ret.get('model') or '')}" placeholder="如 bge-m3"></div>
+                <div class="form-group" style="flex:2"><label>Base URL</label>
+                    <input type="text" name="retrieval_base_url" value="{esc(ret.get('base_url') or '')}" placeholder="如 http://127.0.0.1:11434/v1"></div>
+            </div>
+            <div class="form-group"><label>API Key（api 后端用，留空 = 不用远程）</label>
+                <input type="password" name="retrieval_api_key" value="{esc(ret.get('api_key') or '')}" autocomplete="off"></div>
+
+            <h4 style="margin:14px 0 6px">⑤ 敏感信息治理</h4>
+            <p class="card-sub">命中的写入<b>直接拒绝</b>并告诉模型原因；已在库里的旧事实在注入时打码成 <code>***</code>。
+            勾下面的「常用模板」会在保存时把对应正则追加到框中（可重复勾，不会重复追加）。</p>
+            <div class="form-row" style="align-items:center;flex-wrap:wrap">{template_boxes}</div>
+            <div class="form-group"><label>禁记正则（一行一条，最多 10 条，Python 正则）</label>
+                <textarea name="forbid_patterns" rows="3" style="width:100%;font-family:var(--mono)" placeholder="如：[0-9]{17}[0-9Xx]&#10;[0-9]{16,19}">{esc(patterns)}</textarea></div>
+            <label style="display:flex;gap:6px;align-items:center">
+                <input type="checkbox" name="mask" value="1"{' checked' if sens.get('mask') else ''}> 注入时把命中的敏感片段打码（关掉则连打码都不做，不推荐）
+            </label>
+            <button class="btn btn-primary btn-sm">保存策略</button>
+        </form>
+    </div>"""
+
+
+def _history_rows(items: List[dict]) -> str:
+    """已失效的事实（软删）。历史可回看，保留期满由清理任务真删。"""
+    if not items:
+        return ""
+    rows = []
+    for it in items:
+        src = {"agent": "智能体", "import": "导入", "manual": "人工"}.get(it["source"], it["source"])
+        reason = _END_REASON_LABEL.get(it.get("end_reason") or "", it.get("end_reason") or "已失效")
+        rows.append(
+            f"<tr><td><span class='muted'>{esc(it['content'])}</span>"
+            f"<div class='cell-sub'>{reason} · {src} · 失效于 {esc((it.get('valid_to') or '')[:16])}</div></td></tr>"
+        )
+    return "".join(rows)
+
+
+def _history_block(items: List[dict]) -> str:
+    if not items:
+        return ""
+    return f"""
+        <details style="margin-top:8px">
+            <summary class="muted" style="cursor:pointer;user-select:none">🕓 失效历史（{len(items)} 条，保留 {SUPERSEDED_KEEP_DAYS} 天内可回看）</summary>
+            <div class="table-wrap"><table><tbody>{_history_rows(items)}</tbody></table></div>
+        </details>"""
+
+
 def _item_rows(
     set_id: int,
     items: List[dict],
@@ -127,9 +311,16 @@ def _item_rows(
             else ""
         )
         src = {"agent": "智能体", "import": "导入", "manual": "人工"}.get(it["source"], it["source"])
-        meta = f"{src} · {esc(it['updated_at'][:16])}"
+        tier = it.get("tier") or TIER_STABLE
+        tier_label = TIER_LABEL.get(tier, tier)
+        tier_badge = (
+            "" if tier == TIER_STABLE else f'<span class="badge badge-blue">{tier_label}</span>'
+        )
+        meta = f"{src} · {tier_label} · {esc(it['updated_at'][:16])}"
         if it["origin"]:
             meta += f" · {esc(it['origin'])}"
+        if it.get("origin_quote"):
+            meta += f" · 触发原话「{esc(truncate(it['origin_quote'], 30))}」"
         edit_url = _base(org_id, view, f"edit_item={it['id']}")
         del_url = (
             f"/admin/memory/item/{it['id']}/delete?set_id={set_id}&view={view}&org_id={org_id}"
@@ -140,12 +331,14 @@ def _item_rows(
                 <input type="hidden" name="org_id" value="{org_id}">
                 <input type="hidden" name="view" value="{view}">
                 <div class="form-group" style="flex:1"><textarea name="content" rows="2" style="width:100%">{esc(it['content'])}</textarea></div>
+                <div class="form-group"><label>档位</label>
+                    <select name="tier" class="inp-sm">{_options(TIER_CHOICES, tier)}</select></div>
                 <button class="btn btn-primary btn-sm">保存</button>
                 <a class="btn btn-ghost btn-sm" href="{_base(org_id, view)}">取消</a>
             </form>"""
         else:
             body = (
-                f"{esc(it['content'])} {flag}"
+                f"{esc(it['content'])} {tier_badge} {flag}"
                 f'<div class="cell-sub">{meta}</div>'
             )
         rows.append(
@@ -174,6 +367,7 @@ def _customer_block(
     all_items: int = 0,
     q: str = "",
     open_block: bool = False,
+    history: List[dict] = None,
 ) -> str:
     merge_opts = "".join(
         f'<option value="{o["id"]}">{esc(o["name"])}</option>' for o in others
@@ -198,6 +392,18 @@ def _customer_block(
         link = _base(org_id, view, f"all=1{('&q=' + q) if q else ''}")
         more = (f'<p class="muted" style="margin:6px 0 0">仅显示最近 {len(items)} 条，还有 {hidden} 条较早的记忆 · '
                 f'<a href="{link}">显示全部</a></p>')
+    # 人工接管：把这位客户「智能体写的」事实全部置失效（人工补录的不动，历史保留）
+    agent_count = sum(1 for i in items if i["source"] == "agent")
+    supersede_html = (
+        f"""<form method="POST" action="/admin/memory/{set_id}/customer/{cust['id']}/supersede" class="inline-flex">
+            <input type="hidden" name="org_id" value="{org_id}">
+            <input type="hidden" name="view" value="{view}">
+            <button class="btn btn-ghost btn-sm"
+                onclick="return confirm('把这位客户「智能体写的」{agent_count} 条事实全部置为失效？人工补录的不动，历史保留可查。')">以人工为准（{agent_count}）</button>
+        </form>"""
+        if agent_count
+        else ""
+    )
     return f"""
     <div style="padding:10px 0;border-top:1px solid var(--border,#e4e7ec)">
       <details{' open' if open_block else ''}>
@@ -220,12 +426,14 @@ def _customer_block(
                 </form>
             </details>
             {merge_html}
+            {supersede_html}
             <a class="btn btn-danger btn-sm" href="/admin/memory/customer/{cust['id']}/delete?set_id={set_id}&view={view}&org_id={org_id}"
                onclick="return confirm('删除客户「{esc(cust['name'])}」及其全部事实？')">删除客户</a>
         </div>
         <table style="margin-top:8px">
             <tbody>{_item_rows(set_id, items, org_id, view, edit_item)}</tbody>
         </table>
+        {_history_block(history or [])}
         <form method="POST" action="/admin/memory/{set_id}/item/create" class="form-row" style="margin-top:6px">
             <input type="hidden" name="org_id" value="{org_id}">
             <input type="hidden" name="view" value="{view}">
@@ -247,6 +455,7 @@ async def admin_memory(
     edit_item: int = 0,
     q: str = "",
     all: int = 0,
+    tier: str = "",
 ):
     """记忆集列表 + 详情（view=记忆集 id）。
 
@@ -314,7 +523,20 @@ async def admin_memory(
             msg = msg or "❌ 记忆集不存在（可能已被删除）"
         else:
             customers = await memory_service.list_customers(view)
-            items = await memory_service.list_items(view)
+            items_all = await memory_service.list_items(view, include_inactive=True)
+            items = [i for i in items_all if i["active"]]
+            tier_filter = (tier or "").strip()
+            if tier_filter in TIER_LABEL:
+                items = [i for i in items if (i.get("tier") or TIER_STABLE) == tier_filter]
+            history_by_customer: dict = {}
+            general_history = []
+            for it in items_all:
+                if it["active"]:
+                    continue
+                if it["customer_id"]:
+                    history_by_customer.setdefault(it["customer_id"], []).append(it)
+                else:
+                    general_history.append(it)
             general = [i for i in items if not i["customer_id"]]
             by_customer = {c["id"]: [] for c in customers}
             for it in items:
@@ -356,6 +578,7 @@ async def admin_memory(
                         open_block=bool(edit_item) and any(
                             int(i["id"]) == int(edit_item) for i in rows
                         ),
+                        history=history_by_customer.get(c["id"], []),
                     )
                 )
             blocks = "".join(parts) or ('<p class="muted">没有匹配的客户（换个关键词试试）</p>' if q else
@@ -392,12 +615,14 @@ async def admin_memory(
         <p class="card-sub">{esc(st['description']) or '（无描述）'}</p>
         {_set_form(f"/admin/memory/{st['id']}/update", org_id, st, agents_all)}
     </div>
+    {_policy_card(st, org_id, view)}
     {_cleanup_card(st, org_id, view, cleanup_logs)}
     <div class="card">
         <h3>🌐 通用记忆</h3>
         <p class="card-sub">不绑定客户、对该智能体的所有客户会话都注入（如公司统一话术、通用政策）。</p>
         <div class="table-wrap"><table><tbody>{general_rows}</tbody></table></div>
         {general_more}
+        {_history_block(general_history)}
         <form method="POST" action="/admin/memory/{view}/item/create" class="form-row" style="margin-top:8px">
             <input type="hidden" name="org_id" value="{org_id}">
             <input type="hidden" name="view" value="{view}">
@@ -414,8 +639,10 @@ async def admin_memory(
             {'<input type="hidden" name="all" value="1">' if all else ''}
             <div class="form-group" style="flex:1"><label>按客户筛选</label>
                 <input type="text" name="q" value="{esc(q)}" placeholder="客户名或别名，留空看全部"></div>
+            <div class="form-group"><label>按档位筛选</label>
+                <select name="tier"><option value="">全部档位</option>{_options(TIER_CHOICES, tier)}</select></div>
             <button class="btn btn-outline btn-sm">筛选</button>
-            {f'<a class="btn btn-ghost btn-sm" href="{_base(org_id, view)}">清空</a>' if q else ''}
+            {f'<a class="btn btn-ghost btn-sm" href="{_base(org_id, view)}">清空</a>' if (q or tier) else ''}
         </form>
         <div class="form-row" style="align-items:flex-start">
             <form method="POST" action="/admin/memory/{view}/customer/create" class="form-row" style="flex:1">
@@ -430,8 +657,9 @@ async def admin_memory(
             <summary class="btn btn-outline btn-sm" style="cursor:pointer">📥 批量导入事实（一行一条）</summary>
             <p class="card-sub" style="margin-top:8px">组织创立之初按以往经验预置一套记忆：先填客户名（留空则导入到「通用」），一行一条事实。
             <b>客户只看规范名</b>（不看别名，不会因为名字撞上别人的别名就并进去）；<b>填了客户名就会建这位客户</b>；
-            <b>事实留空 = 只建客户</b>。事实**只追加、绝不改写**：同客户下内容相同的行判重跳过（计入"重复"），
-            已存在的记忆不会被这一行覆盖；超过 500 字的行跳过。</p>
+            <b>事实留空 = 只建客户</b>。<b>内容只追加、状态可变</b>：同客户下内容相同的行判重跳过（计入"重复"），
+            已存在的记忆内容不会被这一行覆盖；失效只会来自显式操作（人工删除 / 清理合并 / 以人工为准），
+            失效后历史仍保留 90 天可回看；超过 500 字的行跳过。</p>
             <form method="POST" action="/admin/memory/{view}/import" class="form-stack">
                 <input type="hidden" name="org_id" value="{org_id}">
                 <input type="hidden" name="view" value="{view}">
@@ -468,6 +696,80 @@ async def admin_memory(
         org_name=cur_org_name,
         org_active="memory",
     )
+
+
+# ── 记忆策略（P2） ──────────────────────────────────
+
+@router.post("/admin/memory/{set_id}/policy")
+async def admin_memory_set_policy(
+    request: Request,
+    set_id: int,
+    org_id: int = Query(0),
+    view: int = Query(0),
+):
+    form = await request.form()
+
+    def _num(key: str, default: int = 0) -> int:
+        try:
+            return int(str(form.get(key) or "").strip() or default)
+        except (TypeError, ValueError):
+            return default
+
+    layers = {
+        t: {
+            "inject_chars": _num(f"{t}_inject_chars"),
+            "items_max": _num(f"{t}_items_max"),
+            "ttl_days": _num(f"{t}_ttl_days"),
+        }
+        for t, _label in TIER_CHOICES
+    }
+    # 勾了「常用禁记模板」就把它对应的正则追加进文本框（去重；手写的仍然保留）
+    pattern_lines = [
+        ln.strip()
+        for ln in str(form.get("forbid_patterns") or "").splitlines()
+        if ln.strip()
+    ]
+    picked = set(form.getlist("forbid_template"))
+    for key, _label, regex in SENSITIVE_TEMPLATES:
+        if key in picked and regex not in pattern_lines:
+            pattern_lines.append(regex)
+    raw = {
+        "preset": str(form.get("preset") or "customer_service"),
+        "layers": layers,
+        "write_mode": str(form.get("write_mode") or "explicit"),
+        "evolution": str(form.get("evolution") or "supersede"),
+        "roster_chars": _num("roster_chars"),
+        "retention_days": _num("retention_days"),
+        "retrieval": {
+            "mode": str(form.get("retrieval_mode") or "recent"),
+            "backend": str(form.get("retrieval_backend") or "local"),
+            "model": str(form.get("retrieval_model") or "")[:200],
+            "base_url": str(form.get("retrieval_base_url") or "")[:500],
+            "api_key": str(form.get("retrieval_api_key") or "")[:500],
+        },
+        "sensitive": {
+            "forbid_patterns": pattern_lines,
+            "mask": form.get("mask") is not None,
+        },
+    }
+    saved = await memory_service.save_policy(set_id, raw)
+    total, _ = policy_budget(saved)
+    return _back(
+        _base(org_id, view or set_id),
+        f"✅ 策略已保存（合计注入上限 {total} 字）",
+    )
+
+
+@router.post("/admin/memory/{set_id}/policy/preset")
+async def admin_memory_set_preset(
+    set_id: int,
+    org_id: int = Query(0),
+    view: int = Query(0),
+    preset: str = Form(""),
+):
+    saved = await memory_service.apply_preset(set_id, preset)
+    label = dict(PRESET_LABELS).get(saved["preset"], saved["preset"])
+    return _back(_base(org_id, view or set_id), f"✅ 已套用预设「{esc(label)}」")
 
 
 # ── 记忆集操作 ──────────────────────────────────────
@@ -640,6 +942,26 @@ async def admin_memory_customer_delete(
     return _back(_base(org_id, view or set_id), "✅ 客户及其事实已删除")
 
 
+@router.post("/admin/memory/{set_id}/customer/{customer_id}/supersede")
+async def admin_memory_customer_supersede(
+    set_id: int,
+    customer_id: int,
+    org_id: int = Query(0),
+    view: int = Query(0),
+):
+    """以人工为准：把该客户智能体写入的有效事实全部置失效（人工补录/导入的一条不动）。"""
+    try:
+        n = await memory_service.supersede_customer_agent_items(set_id, customer_id, reason="manual")
+        return _back(
+            _base(org_id, view or set_id),
+            f"✅ 已把 {n} 条智能体事实置为失效（人工事实未动，历史可回看）"
+            if n
+            else "⚠️ 该客户没有智能体写入的有效事实",
+        )
+    except Exception as e:
+        return _back(_base(org_id, view or set_id), f"❌ {esc(str(e))}")
+
+
 # ── 事实操作 ────────────────────────────────────────
 
 
@@ -667,9 +989,10 @@ async def admin_memory_item_update(
     org_id: int = Query(0),
     view: int = Query(0),
     content: str = Form(...),
+    tier: str = Form(""),
 ):
     try:
-        await memory_service.update_item(set_id, item_id, content)
+        await memory_service.update_item(set_id, item_id, content, tier=tier)
         return _back(_base(org_id, view or set_id), "✅ 已保存")
     except Exception as e:
         return _back(_base(org_id, view or set_id), f"❌ {esc(str(e))}")

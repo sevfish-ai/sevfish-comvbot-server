@@ -87,6 +87,10 @@ async def _cleanup(pool):
         async with conn.cursor() as cur:
             for sid in (SET, SET2):
                 await cur.execute("DELETE FROM memory_items WHERE set_id=%s", (sid,))
+                try:
+                    await cur.execute("DELETE FROM memory_profiles WHERE set_id=%s", (sid,))
+                except Exception:
+                    pass   # 还没建表（第一个用例之前）
                 await cur.execute("DELETE FROM memory_customers WHERE set_id=%s", (sid,))
                 await cur.execute("DELETE FROM memory_sets WHERE id=%s", (sid,))
             await cur.execute(
@@ -1839,3 +1843,674 @@ def test_admin_customer_create_is_name_only():
             await pool.wait_closed()
 
     asyncio.run(main())
+
+
+# ── 4. 分层 / 有效性 / 溯源（P1 A1–A3 + T3 诊断） ────────
+
+
+@pytestmark_db
+def test_tier_order_and_ttl():
+    """档位决定注入顺序；temporary(7 天)/event(30 天) 过期后不再注入，stable 不受影响。"""
+    async def body(svc):
+        await svc.set_robot_memory_sets(ROBOT, write_id=SET, read_ids=[])
+        cid = await svc.add_customer(SET, "张三", "")
+        await svc.add_item(SET, cid, "事件-8月下了首单", tier="event")
+        await svc.add_item(SET, cid, "临时-本周在出差", tier="temporary")
+        await svc.add_item(SET, cid, "稳定-只接受账期60天", tier="stable")
+
+        ctx = await svc.build_memory_context(ROBOT, "张三", "", 2)
+        order = [ctx.index(x) for x in ("稳定-只接受账期60天", "临时-本周在出差", "事件-8月下了首单")]
+        assert order == sorted(order), ctx          # profile→stable→temporary→event
+        assert ctx.count("- [张三]") == 3, ctx
+
+        # 把临时/事件两条的时间拨到过期之后（temporary 7 天、event 30 天）
+        async with svc._pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE memory_items SET updated_at=NOW()-INTERVAL 8 DAY "
+                    "WHERE set_id=%s AND tier='temporary'", (SET,))
+                await cur.execute(
+                    "UPDATE memory_items SET updated_at=NOW()-INTERVAL 31 DAY "
+                    "WHERE set_id=%s AND tier='event'", (SET,))
+                await cur.execute(
+                    "UPDATE memory_items SET updated_at=NOW()-INTERVAL 31 DAY "
+                    "WHERE set_id=%s AND tier='stable'", (SET,))
+                await conn.commit()
+
+        ctx = await svc.build_memory_context(ROBOT, "张三", "", 2)
+        assert "稳定-只接受账期60天" in ctx        # stable 永不因时间掉出
+        assert "临时-本周在出差" not in ctx
+        assert "事件-8月下了首单" not in ctx
+        # 过期不等于删除：列表里仍在（只是不再注入）
+        assert (await svc.count_items(SET)) == 3
+
+    _run(body)
+
+
+@pytestmark_db
+def test_soft_delete_keeps_history_and_frees_dedupe():
+    """软删：默认列表看不到、条数配额释放，历史可回看；同内容可以重新写（旧唯一键已解除）。"""
+    async def body(svc):
+        cid = await svc.add_customer(SET, "张三", "")
+        assert await svc.add_item(SET, cid, "只接受账期60天") is True
+        item = (await svc.list_items(SET))[0]
+        assert await svc.delete_item(SET, item["id"]) is True
+        assert await svc.count_items(SET) == 0
+        assert await svc.list_items(SET) == []
+        hist = await svc.list_items(SET, include_inactive=True)
+        assert len(hist) == 1 and hist[0]["active"] is False
+        assert hist[0]["end_reason"] == "deleted" and hist[0]["valid_to"]
+        # 失效行不占配额，也不会让"同内容重写"撞旧唯一键
+        assert await svc.add_item(SET, cid, "只接受账期60天") is True
+        assert await svc.count_items(SET) == 1
+        assert len(await svc.list_items(SET, include_inactive=True)) == 2
+
+    _run(body)
+
+
+@pytestmark_db
+def test_supersede_touches_agent_items_only():
+    """人工接管：只把智能体写的有效事实置失效，人工补录的一条都不动。"""
+    async def body(svc):
+        cid = await svc.add_customer(SET, "张三", "")
+        await svc.add_item(SET, cid, "智能体记的", source="agent")
+        await svc.add_item(SET, cid, "人工补的", source="manual")
+        n = await svc.supersede_customer_agent_items(SET, cid)
+        assert n == 1
+        assert [i["content"] for i in await svc.list_items(SET)] == ["人工补的"]
+        inactive = [i for i in await svc.list_items(SET, include_inactive=True) if not i["active"]]
+        assert len(inactive) == 1 and inactive[0]["end_reason"] == "manual"
+        # 再点一次没有可失效的 → 0
+        assert await svc.supersede_customer_agent_items(SET, cid) == 0
+
+    _run(body)
+
+
+@pytestmark_db
+def test_cleanup_supersedes_instead_of_deleting():
+    """清理合并：旧事实保留为失效历史（end_reason=consolidated），活跃只剩合并后的结果。"""
+    async def body(svc):
+        cid = await svc.add_customer(SET, "张三", "")
+        await svc.add_item(SET, cid, "旧账期40天", source="agent")
+        await svc.add_item(SET, cid, "旧账期45天", source="agent")
+        await svc.add_item(SET, cid, "人工补的注记", source="manual")
+        old, written = await svc.replace_agent_items(SET, cid, ["账期60天"])
+        assert sorted(old) == ["旧账期40天", "旧账期45天"], old
+        assert written == ["账期60天"], written
+        active = await svc.list_items(SET)
+        assert sorted(i["content"] for i in active) == ["人工补的注记", "账期60天"]
+        inactive = [i for i in await svc.list_items(SET, include_inactive=True) if not i["active"]]
+        assert len(inactive) == 2
+        assert all(i["end_reason"] == "consolidated" for i in inactive)
+        # 人工那一行没有被清理动过
+        assert next(i for i in active if i["source"] == "manual")["content"] == "人工补的注记"
+
+    _run(body)
+
+
+@pytestmark_db
+def test_purge_only_really_old_history():
+    """保留期内不真删；超过保留期由 purge_superseded 真删。"""
+    async def body(svc):
+        cid = await svc.add_customer(SET, "张三", "")
+        await svc.add_item(SET, cid, "会被取代的", source="agent")
+        await svc.replace_agent_items(SET, cid, ["新事实"])
+        assert await svc.purge_superseded() == 0          # 刚失效，保留期内
+        async with svc._pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE memory_items SET valid_to=NOW()-INTERVAL 100 DAY "
+                    "WHERE set_id=%s AND valid_to IS NOT NULL",
+                    (SET,))
+                await conn.commit()
+        assert await svc.purge_superseded() >= 1
+        assert [i["content"] for i in await svc.list_items(SET, include_inactive=True)] == ["新事实"]
+
+    _run(body)
+
+
+@pytestmark_db
+def test_save_records_tier_and_provenance():
+    """memory_save 落档位与溯源（会话行 id + 触发原话）；非法档位回落 stable。"""
+    async def body(svc):
+        await svc.set_robot_memory_sets(ROBOT, write_id=SET, read_ids=[])
+        out = await svc.save_memory(
+            ROBOT, "张三", "本周在出差，回消息慢",
+            tier="temporary", origin_turn_id=12345, origin_quote="我这周在外地，晚上再看",
+        )
+        assert out.startswith("已记录"), out
+        it = next(i for i in await svc.list_items(SET) if i["content"].startswith("本周在出差"))
+        assert it["tier"] == "temporary"
+        assert it["origin_turn_id"] == 12345
+        assert it["origin_quote"] == "我这周在外地，晚上再看"
+
+        await svc.save_memory(ROBOT, "张三", "只接受账期60天", tier="天马行空")
+        tiers = {i["content"]: i["tier"] for i in await svc.list_items(SET)}
+        assert tiers["只接受账期60天"] == "stable"
+
+    _run(body)
+
+
+@pytestmark_db
+def test_injection_diagnostics_explain_empty_and_dropped(monkeypatch):
+    """T3：诊断要能分开回答「没注入（没绑定/没事实）」与「被截断」。"""
+    import importlib
+
+    ms_mod = importlib.import_module("app.services.memory_service")
+
+    async def main():
+        pool = await _pool()
+        svc = _mem_singleton()
+        svc.set_pool(pool)
+        try:
+            await svc.ensure_table()
+            await _cleanup(pool)
+            await _seed(svc)
+
+            # 没绑定 → 空串 + 明确原因
+            diag = {}
+            assert await svc.build_memory_context("zz-not-bound", "张三", "", 2, diag=diag) == ""
+            assert diag["reason"] == "设备未绑定记忆集", diag
+
+            await svc.set_robot_memory_sets(ROBOT, write_id=SET, read_ids=[])
+            cid = await svc.add_customer(SET, "张三", "")
+            for i in range(8):
+                await svc.add_item(SET, cid, f"第{i}条事实内容")
+
+            diag = {}
+            ctx = await svc.build_memory_context(ROBOT, "张三", "", 2, diag=diag)
+            assert diag["matched"] and diag["write_id"] == SET
+            assert sum(diag["by_tier"].values()) == 8 and diag["dropped"] == 0
+            assert 0 < diag["chars"] <= diag["budget"]
+
+            # 预算压到极小 → 事实进不去，dropped 如实计数
+            monkeypatch.setattr(ms_mod, "INJECT_MAX_CHARS", 5)
+            diag = {}
+            ctx = await svc.build_memory_context(ROBOT, "张三", "", 2, diag=diag)
+            assert "- [张三]" not in ctx
+            assert diag["dropped"] > 0 and diag["by_tier"] == {
+                "profile": 0, "stable": 0, "temporary": 0, "event": 0
+            }, diag
+        finally:
+            await _cleanup(pool)
+            pool.close()
+            await pool.wait_closed()
+
+    asyncio.run(main())
+
+
+@pytestmark_db
+def test_memory_page_shows_tier_history_and_supersede():
+    """管理页：档位徽章、触发原话、失效历史折叠块、「以人工为准」按钮与路由。"""
+    from app.routes import memory as memory_route
+    from app.services import agent_service, robot_service
+
+    async def main():
+        pool = await _pool()
+        svc = _mem_singleton()
+        for x in (svc, group_service_singleton(), robot_service, agent_service):
+            x.set_pool(pool)
+        await robot_service.ensure_table()
+        try:
+            await svc.ensure_table()
+            await _cleanup(pool)
+            await _seed(svc)
+            await svc.set_robot_memory_sets(ROBOT, write_id=SET, read_ids=[])
+            cid = await svc.add_customer(SET, "张三", "")
+            await svc.add_item(SET, cid, "智能体记的账期", source="agent",
+                               tier="temporary", origin_quote="我们账期一般 60 天")
+            await svc.add_item(SET, cid, "人工补的注记", source="manual")
+            old = next(i for i in await svc.list_items(SET) if i["source"] == "manual")
+            await svc.delete_item(SET, old["id"])
+
+            html = (await memory_route.admin_memory(
+                msg="", org_id=0, view=SET, edit_item=0)).body.decode()
+            assert "临时" in html                       # 非 stable 档位有徽章
+            assert "触发原话「我们账期一般 60 天」" in html
+            assert "🕓 失效历史（1 条" in html
+            assert "人工删除" in html
+            assert "以人工为准（1）" in html
+
+            r = await memory_route.admin_memory_customer_supersede(
+                set_id=SET, customer_id=cid, org_id=0, view=0)
+            assert r.status_code == 303
+            from urllib.parse import unquote
+            assert "已把 1 条智能体事实置为失效" in unquote(r.headers["location"])
+            assert [i["content"] for i in await svc.list_items(SET)] == []
+        finally:
+            await _cleanup(pool)
+            pool.close()
+            await pool.wait_closed()
+
+    asyncio.run(main())
+
+
+# ── 5. 策略 / 向量检索 / 敏感治理 / 画像 / 摘要 / 被动抽取（P2 + A4/A5 + P3） ──
+
+
+async def _with_pool(body):
+    """起库 → ensure_table → 清场 → 播种 → 跑 body(svc) → 清场收回（新用例共用）。"""
+    pool = await _pool()
+    svc = _mem_singleton()
+    svc.set_pool(pool)
+    try:
+        await svc.ensure_table()
+        await _cleanup(pool)
+        await _seed(svc)
+        await body(svc)
+    finally:
+        await _cleanup(pool)
+        pool.close()
+        await pool.wait_closed()
+
+
+def test_policy_presets_and_clamp():
+    """策略归一化：预设合并、总预算封顶（从后往前削）、枚举回落、0 是有意义的值。"""
+    import importlib
+
+    ms = importlib.import_module("app.services.memory_service")
+
+    default = ms.normalize_policy(None)
+    assert default["preset"] == "customer_service"
+    assert default["write_mode"] == "both"           # 客服预设默认两者都开
+    assert default["layers"]["temporary"] == {"inject_chars": 180, "items_max": 10, "ttl_days": 7}
+
+    total, quotas = ms.policy_budget(ms.preset_policy("sales"))
+    assert (total, quotas["stable"]) == (1750, 1000)
+
+    # 单档调爆 → 总和被削回硬上限；被削的是排在后面的档，不是第一个
+    huge = ms.normalize_policy({"layers": {"stable": {"inject_chars": 9999}}})
+    assert sum(x["inject_chars"] for x in huge["layers"].values()) == ms.INJECT_TOTAL_MAX
+
+    # 枚举不认识 → 回落；负数 → 0（0 有意义：不注入/永久保留）
+    bad = ms.normalize_policy({
+        "write_mode": "nope", "retention_days": -5, "roster_chars": 99999,
+        "sensitive": {"forbid_patterns": ["(", "ok"]},
+    })
+    assert bad["write_mode"] == "explicit"
+    assert bad["retention_days"] == 0
+    assert bad["roster_chars"] == 20000
+    assert bad["sensitive"]["forbid_patterns"] == ["ok"]   # 编译失败的正则被丢弃
+
+    # 显式 0 保留
+    zero = ms.normalize_policy({"layers": {"event": {"inject_chars": 0, "ttl_days": 0}}})
+    assert zero["layers"]["event"]["inject_chars"] == 0
+    assert zero["layers"]["event"]["ttl_days"] == 0
+    text = ms.policy_layers_text(zero)
+    assert "事件" not in text and text.startswith("画像摘要"), text
+
+
+@pytestmark_db
+def test_policy_drives_budget_and_hides_write_rules():
+    """policy 生效：预算收紧后注入变少；write_mode=passive 时不给写入口（save_memory 直接拒绝）。"""
+    async def body(svc):
+        await svc.set_robot_memory_sets(ROBOT, write_id=SET, read_ids=[])
+        cid = await svc.add_customer(SET, "张三", "")
+        for i in range(6):
+            await svc.add_item(SET, cid, f"稳定事实{i}")
+
+        # 收紧 stable 档条数上限 → 注入随之减少
+        await svc.save_policy(SET, {"layers": {"stable": {"items_max": 2}}})
+        ctx = await svc.build_memory_context(ROBOT, "张三", "", 2)
+        assert ctx.count("- [张三]") == 2, ctx
+
+        # 只自动抽取 → 不给模型写工具，直接调用也被拒
+        await svc.save_policy(SET, {"write_mode": "passive"})
+        out = await svc.save_memory(ROBOT, "张三", "只接受账期 60 天")
+        assert out.startswith("错误：这套记忆只开自动抽取"), out
+        ctx = await svc.build_memory_context(ROBOT, "张三", "", 2)
+        assert "值得记：客户的身份" not in ctx, "passive 模式不该给写入规则"
+        # 只剩反面条款（模型不能声称已记）
+        assert "本次**没有**记忆写入工具" in ctx
+
+        # append 演化：清理不置失效（旧条还在）
+        await svc.save_policy(SET, {"evolution": "append"})
+        old, written = await svc.replace_agent_items(SET, cid, ["合并后的事实"])
+        assert len(written) == 1
+        contents = [i["content"] for i in await svc.list_items(SET)]
+        assert "稳定事实0" in contents and "合并后的事实" in contents
+
+    asyncio.run(_with_pool(body))
+
+
+@pytestmark_db
+def test_hybrid_ranking_prefers_relevant_fact():
+    """A5：hybrid 检索时档内按「相似度×近因」排序，相关事实排在前面（本地哈希向量，零成本）。"""
+    async def body(svc):
+        await svc.set_robot_memory_sets(ROBOT, write_id=SET, read_ids=[])
+        cid = await svc.add_customer(SET, "张三", "")
+        await svc.save_policy(SET, {"retrieval": {"mode": "hybrid", "backend": "local"}})
+        # 先写不相关的（更早），再写相关的：只按近因排序时相关的那条本来就靠前，
+        # 所以这里故意把"相关"的写得更早，验证向量排序能把它顶上来
+        await svc.add_item(SET, cid, "客户只接受账期 60 天")
+        await svc.add_item(SET, cid, "客户喜欢蓝色包装")
+        ctx = await svc.build_memory_context(ROBOT, "张三", "", 2, query="账期可以给多久")
+        assert ctx.index("账期") < ctx.index("蓝色包装"), ctx
+
+        # 没给 query 时退回近因（后写的在前）
+        ctx2 = await svc.build_memory_context(ROBOT, "张三", "", 2)
+        assert ctx2.index("蓝色包装") < ctx2.index("账期"), ctx2
+
+    asyncio.run(_with_pool(body))
+
+
+@pytestmark_db
+def test_sensitive_patterns_reject_and_mask():
+    """C4：命禁记正则的写入被拒；已存在的敏感内容注入时打码。"""
+    async def body(svc):
+        await svc.set_robot_memory_sets(ROBOT, write_id=SET, read_ids=[])
+        cid = await svc.add_customer(SET, "张三", "")
+        await svc.save_policy(SET, {"sensitive": {"forbid_patterns": [r"\d{17}[\dXx]"], "mask": True}})
+
+        out = await svc.save_memory(ROBOT, "张三", "身份证 110101199003071234")
+        assert out.startswith("错误：这条内容命中禁记规则"), out
+        assert (await svc.list_items(SET)) == []
+
+        # 人工绕过写入（管理端允许），但注入时必须打码
+        await svc.add_item(SET, cid, "身份证 11010119900307123X", source="manual")
+        ctx = await svc.build_memory_context(ROBOT, "张三", "", 2)
+        assert "11010119900307123X" not in ctx
+        assert "身份证 ***" in ctx, ctx
+
+        # mask=False 时不打码（只拒绝新写入）
+        await svc.save_policy(SET, {"sensitive": {"forbid_patterns": [r"\d{17}[\dXx]"], "mask": False}})
+        ctx = await svc.build_memory_context(ROBOT, "张三", "", 2)
+        assert "11010119900307123X" in ctx
+
+    asyncio.run(_with_pool(body))
+
+
+@pytestmark_db
+def test_passive_policy_removes_memory_save_tool():
+    """write_mode=passive 时 _build_tools 不给 memory_save（有工具它就会以为能记）。"""
+    from app.models.agent import Agent
+    from app.services.agent_service import agent_service
+    from app.services.table_service import table_service
+
+    async def body(svc):
+        agent_service.set_pool(svc._pool)
+        table_service.set_pool(svc._pool)
+        await svc.set_robot_memory_sets(ROBOT, write_id=SET, read_ids=[])
+        agent = Agent(id=AGENT, name="zz策略测试", provider="custom",
+                      base_url="http://127.0.0.1:1", model="m")
+
+        def names(tools):
+            return [t["function"]["name"] for t in tools]
+
+        assert "memory_save" in names(await agent_service._build_tools(agent, ROBOT))
+        await svc.save_policy(SET, {"write_mode": "passive"})
+        assert "memory_save" not in names(await agent_service._build_tools(agent, ROBOT))
+        await svc.save_policy(SET, {"write_mode": "both"})
+        assert "memory_save" in names(await agent_service._build_tools(agent, ROBOT))
+
+    asyncio.run(_with_pool(body))
+
+
+@pytestmark_db
+def test_tier_edit_and_filter_page():
+    """人工改档位 + 按档位筛选（后端早就支持 tier，这一段补 UI 接线）。"""
+    from app.routes import memory as memory_route
+    from app.services.agent_service import agent_service
+    from app.services.robot_service import robot_service
+
+    async def body(svc):
+        agent_service.set_pool(svc._pool)
+        robot_service.set_pool(svc._pool)
+        cid = await svc.add_customer(SET, "张三", "")
+        item_id = None
+        await svc.add_item(SET, cid, "临时-本周在出差", tier="temporary")
+        async with svc._pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT id FROM memory_items WHERE set_id=%s AND content=%s", (SET, "临时-本周在出差"))
+                item_id = (await cur.fetchone())[0]
+        assert await svc.update_item(SET, item_id, "临时-本周在出差", tier="stable")
+        rows = await svc.list_items(SET)
+        assert rows[0]["tier"] == "stable"
+
+        # 页面：按档位筛选（stable 有 1 条，temporary 0 条）
+        html = (await memory_route.admin_memory(
+            msg="", org_id=0, view=SET, edit_item=0, q="", all=0, tier="temporary")).body.decode()
+        assert "全部档位" in html          # 筛选下拉在
+        assert "临时-本周在出差" not in html  # 已被筛掉（现在它是 stable）
+
+        # 编辑表单带档位下拉，POST 传 tier 生效
+        r = await memory_route.admin_memory_item_update(
+            set_id=SET, item_id=item_id, org_id=0, view=0, content="临时-本周在出差", tier="temporary")
+        assert r.status_code == 303
+        assert (await svc.list_items(SET))[0]["tier"] == "temporary"
+        html = (await memory_route.admin_memory(
+            msg="", org_id=0, view=SET, edit_item=0, q="", all=0, tier="temporary")).body.decode()
+        assert "临时-本周在出差" in html
+
+    asyncio.run(_with_pool(body))
+
+
+@pytestmark_db
+def test_cleanup_writes_profile_and_profile_is_injected():
+    """C1：清理模型顺手产出客户画像 → 落 memory_profiles → 常驻注入（profile 档最前）。"""
+    from app.services import agent_service
+    from app.services.memory_cleanup_service import memory_cleanup_service
+
+    async def body(svc):
+        agent_service.set_pool(svc._pool)
+        await svc.set_robot_memory_sets(ROBOT, write_id=SET, read_ids=[])
+        cid = await svc.add_customer(SET, "张三", "")
+        await svc.add_item(SET, cid, "账期 35 天", source="agent")
+        await svc.update_set(SET, "画像测试集", "")
+        await svc.set_cleanup_config(SET, 24, AGENT)
+
+        class _FakeAgent:
+            id = AGENT
+            name = "清理用智能体"
+            enabled = True
+
+        orig_get, orig_chat = agent_service.get_agent, agent_service._chat_completion
+
+        async def fake_get_agent(aid):
+            return _FakeAgent()
+
+        async def fake_chat(agent, messages, **kw):
+            return '{"facts": ["账期要求 35 天"], "profile": "苏州经销商，重账期，决策快。"}'
+
+        agent_service.get_agent, agent_service._chat_completion = fake_get_agent, fake_chat
+        try:
+            r = await memory_cleanup_service.cleanup_set(SET, trigger="test")
+        finally:
+            agent_service.get_agent, agent_service._chat_completion = orig_get, orig_chat
+        assert r["ok"], r
+
+        row = (await svc.get_profiles(SET, [cid])).get(cid, "")
+        assert "苏州经销商" in row, row
+        ctx = await svc.build_memory_context(ROBOT, "张三", "", 2)
+        assert "画像：苏州经销商" in ctx, ctx
+        assert ctx.index("画像：") < ctx.index("账期要求 35 天")   # 画像在事实前
+
+    asyncio.run(_with_pool(body))
+
+
+@pytestmark_db
+def test_extract_service_writes_facts_once():
+    """C3：会话安静后被动补抽事实；同一段对话只抽一次（写 state 防重）。"""
+    from app.services import agent_service
+    from app.services.memory_extract_service import memory_extract_service as extract
+
+    async def body(svc):
+        agent_service.set_pool(svc._pool)
+        await svc.set_robot_memory_sets(ROBOT, write_id=SET, read_ids=[])
+        cid = await svc.add_customer(SET, "张三", "")
+        await svc.update_set(SET, "抽取测试集", "")
+        await svc.set_cleanup_config(SET, 24, AGENT)
+        await svc.save_policy(SET, {"write_mode": "both"})
+
+        conv = {"conv_id": 990031001, "robot_id": ROBOT, "room_name": "张三", "speaker": "",
+                "room_type": 2, "last_msg_at": None,
+                "history": '[{"role":"user","content":"我们账期一般 60 天"},'
+                           '{"role":"assistant","content":"好的，我记一下"}]'}
+
+        class _FakeAgent:
+            id = AGENT
+            name = "抽取用智能体"
+            enabled = True
+
+        orig_get, orig_chat = agent_service.get_agent, agent_service._chat_completion
+
+        async def fake_get_agent(aid):
+            return _FakeAgent()
+
+        async def fake_chat(agent, messages, **kw):
+            return '["客户账期要求 60 天", "客户是苏州的经销商"]'
+
+        agent_service.get_agent, agent_service._chat_completion = fake_get_agent, fake_chat
+        orig_due = extract._due_conversations
+        extract._due_conversations = lambda: _fake_due([conv])
+        try:
+            r = await extract.run_once()
+            assert r["conv"] == 1 and r["added"] == 2, r
+            rows = await svc.list_items(SET)
+            assert {i["content"] for i in rows} == {"客户账期要求 60 天", "客户是苏州的经销商"}
+            assert all(i["source"] == "agent" and i["origin"] == "自动抽取" for i in rows)
+            # 再抽一次：用**真实**的 _due_conversations，state 已记录 → 这个会话不会再被扫到
+            extract._due_conversations = orig_due
+            calls = []
+
+            async def fake_chat2(agent, messages, **kw):
+                calls.append(1)
+                return "[]"
+
+            agent_service._chat_completion = fake_chat2
+            rows_now = await extract._due_conversations()
+            assert conv["conv_id"] not in [r["conv_id"] for r in rows_now], rows_now
+            assert not calls
+        finally:
+            agent_service.get_agent, agent_service._chat_completion = orig_get, orig_chat
+            extract._due_conversations = orig_due
+            async with svc._pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "DELETE FROM memory_extract_state WHERE conv_id=%s", (conv["conv_id"],))
+                    await conn.commit()
+
+    async def _fake_due(rows):
+        return rows
+
+    asyncio.run(_with_pool(body))
+
+
+@pytestmark_db
+def test_conversation_summary_is_stored():
+    """C2：历史超窗口时把更早的部分压成摘要落库（同一会话只有一行）。"""
+    from app.models.agent import Agent
+    from app.services.agent_service import agent_service
+
+    async def body(svc):
+        agent_service.set_pool(svc._pool)
+        agent = Agent(id=AGENT, name="zz摘要测试", provider="custom",
+                      base_url="http://127.0.0.1:1", model="m")
+        orig = agent_service._chat_completion
+
+        async def fake_chat(a, messages, **kw):
+            return "客户要 60 天账期，已约定周一回电。"
+
+        agent_service._chat_completion = fake_chat
+        try:
+            head = [{"role": "user", "content": "我们账期一般 60 天"},
+                    {"role": "assistant", "content": "了解，周一回电确认"}]
+            got = await agent_service._summarize_history(agent, "", head, ROBOT, "张三", "")
+            assert "60 天账期" in got
+            # 第二次把已有摘要一起合并（不丢上一段）
+            got2 = await agent_service._summarize_history(agent, got, head, ROBOT, "张三", "")
+            assert got2
+            async with svc._pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT COUNT(*) FROM agent_summaries WHERE robot_id=%s AND room_name=%s",
+                        (ROBOT, "张三"))
+                    assert (await cur.fetchone())[0] == 1
+                    await cur.execute(
+                        "DELETE FROM agent_summaries WHERE robot_id=%s AND room_name=%s", (ROBOT, "张三"))
+                    await conn.commit()
+        finally:
+            agent_service._chat_completion = orig
+
+    asyncio.run(_with_pool(body))
+
+
+@pytestmark_db
+def test_policy_page_explains_params_and_applies_templates():
+    """配置页必须自解释：预设适用场景、每个参数改了什么、禁记模板可勾选。
+
+    模板不是装饰：勾了「身份证」就真的把正则写进 policy（否则管理员以为勾了、其实没生效）。
+    """
+    from urllib.parse import unquote
+
+    import httpx
+
+    from app.main import app
+    from app.routes import memory as memory_route
+    from app.services import agent_service, group_service, robot_service
+
+    async def body(svc):
+        agent_service.set_pool(svc._pool)
+        robot_service.set_pool(svc._pool)
+        group_service.set_pool(svc._pool)
+        html = (
+            await memory_route.admin_memory(
+                msg="", org_id=0, view=SET, edit_item=0, q="", all=0
+            )
+        ).body.decode()
+        # 预设卡片带「这套适合谁」
+        assert "客服 / 售后：客户多、问题碎" in html
+        assert "销售 / 商务：跟进周期长" in html
+        # 参数解释：档位放什么、过期不等于删除、0 的含义
+        assert "放什么" in html
+        assert "过期只是不再注入，不删除" in html
+        assert "0 = 这一档完全不注入" in html
+        # 禁记模板勾选框（含正则原文）
+        assert 'name="forbid_template" value="idcard"' in html
+        assert "[0-9]{17}[0-9Xx]" in html
+
+        base_form = {
+            "preset": "customer_service",
+            "profile_inject_chars": "300", "profile_items_max": "3", "profile_ttl_days": "0",
+            "stable_inject_chars": "900", "stable_items_max": "50", "stable_ttl_days": "0",
+            "temporary_inject_chars": "180", "temporary_items_max": "10", "temporary_ttl_days": "7",
+            "event_inject_chars": "120", "event_items_max": "10", "event_ttl_days": "30",
+            "write_mode": "explicit", "evolution": "supersede",
+            "roster_chars": "2000", "retention_days": "90",
+            "retrieval_mode": "recent", "retrieval_backend": "local",
+            "mask": "1",
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as cli:
+            for _ in range(2):  # 连点两次不该重复追加
+                r = await cli.post(
+                    f"/admin/memory/{SET}/policy",
+                    data={**base_form, "forbid_patterns": "", "forbid_template": ["idcard", "phone"]},
+                )
+                assert r.status_code == 303
+        assert "策略已保存" in unquote(r.headers["location"])
+
+        pol = (await svc.get_set(SET))["policy"]
+        pats = pol["sensitive"]["forbid_patterns"]
+        assert pats.count(r"[0-9]{17}[0-9Xx]") == 1
+        assert "1[3-9][0-9]{9}" in pats
+        assert pol["sensitive"]["mask"] is True
+
+        # 手写的正则保留，模板只追加（真实页面里文本框预填的就是已存的规则）
+        typed = "\n".join(pats) + "\n工号[0-9]{6}"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as cli:
+            r = await cli.post(
+                f"/admin/memory/{SET}/policy",
+                data={**base_form, "forbid_patterns": typed, "forbid_template": ["email"]},
+            )
+            assert r.status_code == 303
+        pats = (await svc.get_set(SET))["policy"]["sensitive"]["forbid_patterns"]
+        assert "工号[0-9]{6}" in pats
+        assert r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}" in pats
+        assert r"[0-9]{17}[0-9Xx]" in pats  # 上次存的没被清掉
+
+    asyncio.run(_with_pool(body))

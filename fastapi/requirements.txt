@@ -1,3 +1,10 @@
+# 服务端依赖锁定清单（pip freeze 全量：直接依赖 + 传递依赖，版本一律钉住）。
+# 分组入口：FastAPI/uvicorn + aiomysql + httpx + pydantic；测试用 pytest；知识库 PDF 用 pypdf。
+# OCR 是可选功能，入口 paddleocr（agent_service 懒加载），其传递依赖
+# （paddlex / opencv-contrib-python / onnxruntime / protobuf / pypdfium2 ...）一并钉住，
+# 少了它们部署后 OCR 策略会直接 ImportError。
+# 刻意不含：python-jose + cryptography 全套（/ext 会话签名用标准库 hmac+scrypt，零依赖）；
+# watchfiles（run.py 明确 reload=False —— 热重载会清空内存里的 WS 连接注册表）。
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.3
 aiomysql==0.3.2
@@ -9,14 +16,11 @@ anyio==4.14.2
 attrs==26.1.0
 bce-python-sdk==0.9.76
 certifi==2026.7.22
-cffi==2.1.1
 chardet==7.6.0
 charset-normalizer==3.5.1
 click==8.4.2
 colorlog==6.12.0
 crc32c==2.9
-cryptography==50.0.0
-ecdsa==0.19.2
 fastapi==0.141.1
 filelock==3.32.4
 flatbuffers==25.12.19
@@ -45,9 +49,7 @@ propcache==0.5.2
 protobuf==7.36.0
 psutil==7.2.2
 py-cpuinfo==9.0.0
-pyasn1==0.6.4
 pyclipper==1.4.0
-pycparser==3.0
 pycryptodome==3.23.0
 pydantic==2.13.4
 pydantic-settings==2.15.0
@@ -60,11 +62,9 @@ pytest==9.1.1
 python-bidi==0.6.11
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.3
-python-jose==3.5.0
 python-multipart==0.0.32
 PyYAML==6.0.2
 requests==2.34.2
-rsa==4.9.1
 ruamel.yaml==0.19.1
 setuptools==84.0.0
 shapely==2.1.2
@@ -77,7 +77,6 @@ ujson==5.13.0
 urllib3==2.7.0
 uvicorn==0.52.4
 uvloop==0.22.1
-watchfiles==1.2.0
 wcwidth==0.8.2
 websockets==17.0.1
 yarl==1.24.5

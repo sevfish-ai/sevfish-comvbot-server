@@ -46,6 +46,9 @@ from ..services.memory_service import (
     CLEANUP_FREQ_CHOICES,
     cleanup_freq_label,
     CUSTOMER_NAME_MAX,
+    PRESET_HINTS,
+    policy_budget,
+    policy_layers_text,
     ITEM_MAX_CHARS,
     ITEMS_PER_CUSTOMER,
     LIMITS as MEMORY_LIMITS,
@@ -1942,6 +1945,31 @@ async def _cleanup_note(set_id: int) -> str:
             '人工补录与批量导入的事实不参与（只作为参考）。此配置只读，需要调整请联系管理员。</span>')
 
 
+async def _policy_note(set_id: int) -> str:
+    """记忆策略的只读说明：注入预算 / 检索方式 / 失效历史保留期。
+
+    控制台不支持改（改在内网管理端），这里只让客户知道「记了什么、注入多少、留多久」。
+    """
+    st = await memory_service.get_set(set_id) or {}
+    pol = st.get("policy") or {}
+    total, _quotas = policy_budget(pol)
+    hybrid = ((pol.get("retrieval") or {}).get("mode") or "recent") == "hybrid"
+    keep = int(pol.get("retention_days") or 0)
+    keep_text = "永不自动删除" if keep <= 0 else f"{keep} 天后真删"
+    mode = {"explicit": "只主动记", "passive": "只自动抽取", "both": "两者都开"}.get(
+        pol.get("write_mode") or "", pol.get("write_mode") or ""
+    )
+    hint = PRESET_HINTS.get(pol.get("preset") or "", "")
+    return (
+        '<span class="x-pill x-pill-info">记忆策略</span> '
+        f'<span style="color:var(--text-2)">写入：{esc(mode)}；注入：{esc(policy_layers_text(pol))}'
+        f"（合计 {total} 字）；检索：{'相关度 + 近因（向量）' if hybrid else '只按最近'}；"
+        f"失效历史保留：{esc(keep_text)}。"
+        + (f"<br>适用场景：{esc(hint)}" if hint else "")
+        + "此配置只读，需要调整请联系管理员。</span>"
+    )
+
+
 @router.get("/memory")
 async def memory_sets(request: Request):
     """记忆集列表：只显示落在可见范围内的（记忆集不可新建/删除，只能进去管理记忆）。"""
@@ -2094,6 +2122,7 @@ async def memory_detail(request: Request, set_id: int, m: str = "", edit_item: i
           位客户、<b>{len(items)}</b> 条记忆（上限 {SET_MAX_ITEMS} 条{f'，<b>已满</b>' if full else ''}）。
           超限只会被拒绝，不会静默丢数据。</p>
           <p style="margin:10px 0 0">{await _cleanup_note(set_id)}</p>
+          <p style="margin:10px 0 0">{await _policy_note(set_id)}</p>
           <details style="margin-top:10px">
             <summary style="cursor:pointer;user-select:none">🛡️ 护栏与阈值说明</summary>
             <ul style="margin:8px 0 0;padding-left:18px;color:var(--text-2);font-size:13px;line-height:1.9">{limits}</ul>

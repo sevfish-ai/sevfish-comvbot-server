@@ -202,6 +202,8 @@ _MEMORY_SAVE_TOOL = {
             "一条只记一个事实，写成一句话（≤200 字）；同一件事不要重复记。"
             "customer 填客户规范名：私聊填会话名；群聊填当前发言者名（群名不是客户）；"
             "若上下文的名册里已有这位客户，必须用名册里的规范名，不要另起新名字。"
+            "tier：能长期成立的身份/偏好/账期 = stable；只对当前这阵子成立的（出差、本周促销、"
+            "临时安排）= temporary；某次订单/投诉的节点 = event。拿不准就用 stable。"
         ),
         "parameters": {
             "type": "object",
@@ -215,6 +217,14 @@ _MEMORY_SAVE_TOOL = {
                     "description": (
                         "客户规范名。私聊填当前会话名；群聊填当前发言者名；"
                         "名册里已有该客户时必须用名册中的规范名。留空则按当前会话名推断。"
+                    ),
+                },
+                "tier": {
+                    "type": "string",
+                    "enum": ["stable", "temporary", "event"],
+                    "description": (
+                        "生命周期：stable=长期稳定（默认）、temporary=临时（7 天后不再自动带上）、"
+                        "event=某次事件节点（30 天后不再自动带上）。"
                     ),
                 },
             },
@@ -388,6 +398,10 @@ _ocr_engine = None
 # @ 提及的两种写法：半角 @ 与全角 ＠（企微正文里两种都出现过）
 _AT_CHARS = "@＠"
 
+_SUMMARY_PROMPT = """你是会话摘要器。把「已有摘要」与「新增对话」合并成一段不超过 300 字的摘要，
+供之后继续服务同一位客户时当作上下文。只保留：客户身份/公司/角色、诉求与问题、已确认的结论、
+承诺与约定时间、未完成事项。不要编造、不要写评价、不要复述寒暄。直接输出摘要正文，不要标题。"""
+
 
 def mentions_me(text: str, self_name: str) -> bool:
     """正文里是否 @ 了本机（决定"要不要把这条消息交给模型"）。
@@ -507,6 +521,23 @@ class AgentService:
                     )
                 except Exception:
                     pass  # 索引已存在
+                # 会话摘要（C2）：历史超出窗口时把更早的部分压成一段，随会话长期携带
+                await cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS agent_summaries (
+                        id          INT AUTO_INCREMENT PRIMARY KEY,
+                        agent_id    INT          NOT NULL,
+                        robot_id    VARCHAR(10)  NOT NULL,
+                        room_name   VARCHAR(200) NOT NULL,
+                        speaker     VARCHAR(200) NOT NULL DEFAULT '',
+                        summary     TEXT,
+                        covered     INT          NOT NULL DEFAULT 0,
+                        updated_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                     ON UPDATE CURRENT_TIMESTAMP,
+                        UNIQUE KEY uk_summary (agent_id, robot_id, room_name, speaker)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                    """
+                )
                 # robots 表补 agent_id 列（幂等）
                 try:
                     await cur.execute(
@@ -1028,7 +1059,10 @@ class AgentService:
         try:
             mem_link = await memory_service.get_robot_memory_sets(robot_id) if robot_id else {}
             if mem_link.get("write"):
-                tools.append(dict(_MEMORY_SAVE_TOOL))
+                # 策略 write_mode=passive（只自动抽取）时不给模型写工具：有工具它就会以为能记
+                mem_set = await memory_service.get_set(int(mem_link["write"]))
+                if not mem_set or (mem_set.get("policy") or {}).get("write_mode") != "passive":
+                    tools.append(dict(_MEMORY_SAVE_TOOL))
         except Exception as e:
             logger.warning(f"读取设备记忆集失败 robot={robot_id}: {e}")
         try:
@@ -1414,6 +1448,10 @@ class AgentService:
                 str(args.get("content") or ""),
                 origin=str(ctx.get("room_name") or ""),
                 clue=str(clue or ""),
+                tier=str(args.get("tier") or ""),
+                origin_turn_id=int(ctx.get("turn_id") or 0),
+                # 溯源：触发这次写入的原话片段（会话历史是一会话一行、没有逐轮 id）
+                origin_quote=str(ctx.get("user_text") or "")[:300],
             )
         # 创建任务工具（需智能体授权 allow_task_create）；
         # 透传当前会话设备 robot_id 与会话上下文 tool_ctx（含 org_id），
@@ -1936,6 +1974,54 @@ class AgentService:
             history.pop(0)
         return history
 
+    async def _summarize_history(
+        self, agent, prev_summary: str, head: List[dict],
+        robot_id: str = "", room_name: str = "", speaker: str = "",
+    ) -> str:
+        """把被窗口挤掉的更早对话压成摘要（落 agent_summaries），失败就沿用旧摘要。"""
+        lines = []
+        for m in head[-40:]:
+            role = "客户" if m.get("role") == "user" else "客服"
+            text = str(m.get("content") or "").strip().replace("\n", " ")
+            if text:
+                lines.append(f"{role}：{text[:300]}")
+        if not lines:
+            return prev_summary
+        prompt = ""
+        if prev_summary:
+            prompt += f"【已有摘要】\n{prev_summary}\n\n"
+        prompt += "【新增对话】\n" + "\n".join(lines)
+        try:
+            text = await self._chat_completion(
+                agent,
+                [{"role": "system", "content": _SUMMARY_PROMPT},
+                 {"role": "user", "content": prompt}],
+                allow_extra_tools=False,
+            )
+        except Exception as e:
+            logger.warning(f"会话摘要生成失败 robot={robot_id} room={room_name}: {e}")
+            return prev_summary
+        summary = str(text or "").strip()[:800]
+        if not summary:
+            return prev_summary
+        covered = len(lines)
+        try:
+            async with self._pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """INSERT INTO agent_summaries
+                               (agent_id, robot_id, room_name, speaker, summary, covered)
+                           VALUES (%s,%s,%s,%s,%s,%s)
+                           ON DUPLICATE KEY UPDATE
+                               summary=%s, covered=covered+%s, updated_at=NOW()""",
+                        (agent.id, robot_id, room_name, speaker, summary, covered,
+                         summary, covered),
+                    )
+                    await conn.commit()
+        except Exception as e:
+            logger.warning(f"会话摘要落库失败 robot={robot_id} room={room_name}: {e}")
+        return summary
+
     # ── 图片消息处理（策略 0=路径 1=Base64 视觉 2=OCR）──────────
 
     async def _build_user_content(
@@ -2101,20 +2187,29 @@ class AgentService:
         # 群聊（1=外部群 3=内部群）按发言者隔离会话历史，避免同群多成员上下文互相污染；私聊不隔离
         conv_speaker = speaker if (int(room_type) in (1, 3) and speaker) else ""
 
-        # 1. 读取历史
+        # 1. 读取历史（连带会话行 id：记忆写入要记「来自哪个会话」的溯源）
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    """SELECT agent_id, history, last_msg_at
+                    """SELECT id, agent_id, history, last_msg_at
                        FROM agent_conversations
                        WHERE robot_id=%s AND room_name=%s AND speaker=%s""",
                     (robot_id, room_name, conv_speaker),
                 )
                 row = await cur.fetchone()
+                await cur.execute(
+                    """SELECT summary FROM agent_summaries
+                       WHERE agent_id=%s AND robot_id=%s AND room_name=%s AND speaker=%s""",
+                    (agent.id, robot_id, room_name, conv_speaker),
+                )
+                srow = await cur.fetchone()
 
         history: List[dict] = []
+        conv_summary = (srow[0] or "") if srow else ""
+        conv_id = 0
         if row:
-            conv_agent_id, raw_history, last_msg_at = row[0], row[1], row[2]
+            conv_id = int(row[0] or 0)
+            conv_agent_id, raw_history, last_msg_at = row[1], row[2], row[3]
             try:
                 history = json.loads(raw_history) if raw_history else []
                 if not isinstance(history, list):
@@ -2132,6 +2227,17 @@ class AgentService:
                         f"会话空闲 {int(idle_seconds / 60)} 分钟，自动开启新会话: {robot_id} / {room_name}"
                     )
                     history = []
+            if not history:
+                conv_id = 0   # 历史被清空 = 上一段会话结束，溯源不该指回旧会话
+
+        # 2c. 历史超出窗口（max_context_turns 轮 = 2N 条）→ 把更早的部分压成摘要再丢掉原文，
+        #     否则 `_trim_history` 直接截断 = 老话题凭空消失（客户上周说的约束这周就"忘了"）
+        if len(history) > agent.max_context_turns * 2:
+            head = history[: len(history) - agent.max_context_turns * 2]
+            history = history[len(head):]
+            conv_summary = await self._summarize_history(
+                agent, conv_summary, head, robot_id, room_name, conv_speaker
+            )
 
         # 3. 按图片策略组装本轮用户消息内容
         #    user_msg_content：发给 LLM 的 content（多模态时可为一组内容块）
@@ -2171,13 +2277,25 @@ class AgentService:
                 f"{rag_context}\n\n"
                 "请优先参考上述资料回答；若资料与当前问题无关，忽略资料按自身知识回答。"
             )
+        mem_diag: dict = {}
         try:
             memory_context = await memory_service.build_memory_context(
-                robot_id, room_name or "", speaker or "", int(room_type)
+                robot_id, room_name or "", speaker or "", int(room_type),
+                diag=mem_diag, query=user_text or "",
             )
         except Exception as e:
             memory_context = ""
             logger.warning(f"长期记忆读取失败 robot={robot_id}: {e}", exc_info=True)
+        if mem_diag:
+            # T3 埋点：「没记 / 没注入 / 被截断」必须能在日志里分开看见
+            logger.info(
+                f"🧠 记忆注入 robot={robot_id} 会话={room_name}|{speaker} "
+                f"命中客户={len(mem_diag.get('matched') or [])} "
+                f"条目={sum((mem_diag.get('by_tier') or {}).values())} "
+                f"字符={mem_diag.get('chars')}/{mem_diag.get('budget')} "
+                f"截断={mem_diag.get('dropped')} 名册={mem_diag.get('roster')}"
+                + (f" 空原因={mem_diag['reason']}" if mem_diag.get("reason") else "")
+            )
         if memory_context:
             system_text = (
                 f"{system_text}\n\n" if system_text else ""
@@ -2284,6 +2402,11 @@ class AgentService:
         ) + "\n".join(session_lines)
         if system_text:
             messages.append({"role": "system", "content": system_text})
+        if conv_summary:
+            messages.append({
+                "role": "system",
+                "content": f"【此前对话摘要】\n{conv_summary}",
+            })
         messages.extend(history)
         messages.append({"role": "user", "content": user_msg_content})
 
@@ -2299,6 +2422,8 @@ class AgentService:
             "speaker": speaker or "",
             "user_text": user_text,
             "org_id": org_id,
+            # 会话行 id（溯源用；0 = 本段会话还没有落库的历史）
+            "turn_id": conv_id,
         }
 
         try:

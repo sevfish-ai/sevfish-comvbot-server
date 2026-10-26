@@ -43,6 +43,7 @@ from .services import (
     skill_service,
     memory_service,
     memory_cleanup_service,
+    memory_extract_service,
     ext_user_service,
     provision_service,
 )
@@ -237,6 +238,7 @@ async def startup_event():
 
         await task_service.start()  # 启动定时调度 + 条件触发引擎
         await memory_cleanup_service.start()  # 启动记忆清理调度（到期的记忆集自动整理）
+        await memory_extract_service.start()  # 启动被动抽取（会话安静后补抽客户事实）
     except Exception as e:
         logger.critical(f"❌ Failed to connect to MySQL: {e}")
         raise
@@ -278,6 +280,7 @@ async def shutdown_event():
     """Application shutdown"""
     await task_service.stop()  # 停止任务调度/条件轮询
     await memory_cleanup_service.stop()
+    await memory_extract_service.stop()
     pool = getattr(app.state, "db_pool", None)
     if pool:
         pool.close()

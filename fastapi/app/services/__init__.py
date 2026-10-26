@@ -32,6 +32,7 @@ skill_service = skill_service
 ext_user_service = ext_user_service
 memory_service = memory_service
 from .memory_cleanup_service import memory_cleanup_service  # noqa: E402  （依赖 memory_service 单例）
+from .memory_extract_service import memory_extract_service  # noqa: E402  （依赖 memory_service 单例）
 
 __all__ = [
     "aivbot_service",
@@ -47,6 +48,7 @@ __all__ = [
     "ext_user_service",
     "memory_service",
     "memory_cleanup_service",
+    "memory_extract_service",
     "provision_service",
     "AivbotService",
     "RobotService",
